@@ -6,23 +6,16 @@ on:
   workflow_dispatch:
     inputs:
       fork_repo:
-        description: 'Fork repository (owner/repo)'
+        description: 'Source repository to build from (owner/repo)'
         required: false
         default: 'chainguard-forks/ingress-nginx'
-      docker_org:
-        description: 'Docker Hub organization/username (defaults to the DOCKERHUB_USERNAME secret)'
-        required: false
-        default: 'porterhub'
-      ghcr_org:
-        description: 'Github Container Registry organization/username (defaults to the GHCR_USERNAME secret)'
-        required: false
-        default: 'porter-dev'
 
+# Everything (nginx base, controller images, Helm chart) is published to the
+# GitHub Container Registry under the owner of the repository running this
+# workflow, i.e. ghcr.io/<lowercased github.repository_owner>/..., using the
+# built-in GITHUB_TOKEN. No external registry credentials are needed.
 env:
-  REGISTRY: docker.io
   GHCR_REGISTRY: ghcr.io
-  DOCKER_ORG: ${{ github.event.inputs.docker_org || secrets.DOCKERHUB_USERNAME }}
-  GHCR_ORG: ${{ github.event.inputs.ghcr_org || secrets.GHCR_USERNAME || github.repository_owner }}
   FORK_REPO: ${{ github.event.inputs.fork_repo || 'chainguard-forks/ingress-nginx' }}
   # Platforms to build. 32-bit linux/arm/v7 is intentionally excluded: it is
   # irrelevant for cloud Kubernetes nodes and its base build breaks under QEMU
@@ -38,15 +31,27 @@ env:
 jobs:
   prepare:
     name: "Resolve controller + nginx base matrix"
-    runs-on: ubicloud-standard-2
+    runs-on: ubuntu-24.04
     outputs:
       controller_matrix: ${{ steps.resolve.outputs.controller_matrix }}
       base_matrix: ${{ steps.resolve.outputs.base_matrix }}
       base_build_matrix: ${{ steps.resolve.outputs.base_build_matrix }}
       tag_suffix: ${{ steps.suffix.outputs.tag_suffix }}
+      ghcr_prefix: ${{ steps.owner.outputs.ghcr_prefix }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Compute GHCR namespace
+        id: owner
+        env:
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          # GHCR references must be lowercase, but owner names may not be.
+          prefix="${GHCR_REGISTRY}/$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')"
+          echo "Publishing all artifacts under ${prefix}"
+          echo "ghcr_prefix=${prefix}" >> "$GITHUB_OUTPUT"
 
       - name: Compute image tag suffix
         id: suffix
@@ -134,8 +139,9 @@ jobs:
 
   build-nginx-base:
     name: "Build nginx base ${{ matrix.base_tag }} (${{ matrix.arch }})"
-    # Each arch builds on its own native runner, so nothing runs under QEMU.
-    runs-on: ${{ matrix.arch == 'arm64' && 'ubicloud-standard-16-arm' || 'ubicloud-standard-16' }}
+    # Each arch builds on its own native GitHub-hosted runner, so nothing runs
+    # under QEMU. The arm64 runner is free for public repositories.
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     needs: prepare
     strategy:
       fail-fast: false
@@ -153,8 +159,14 @@ jobs:
 
       - name: Configure Docker registry mirror
         run: |
+          set -euo pipefail
+          # Merge into the runner's existing daemon.json rather than overwrite
+          # it: GitHub-hosted runners ship their own settings in there.
           sudo mkdir -p /etc/docker
-          echo '{"registry-mirrors": ["https://mirror.gcr.io"]}' | sudo tee /etc/docker/daemon.json
+          [ -s /etc/docker/daemon.json ] || echo '{}' | sudo tee /etc/docker/daemon.json >/dev/null
+          sudo jq '. + {"registry-mirrors": ["https://mirror.gcr.io"]}' /etc/docker/daemon.json > /tmp/daemon.json
+          sudo mv /tmp/daemon.json /etc/docker/daemon.json
+          cat /etc/docker/daemon.json
           sudo systemctl restart docker
 
       - name: Set up Docker Buildx
@@ -166,27 +178,28 @@ jobs:
             [registry."docker.io"]
               mirrors = ["mirror.gcr.io"]
 
-      - name: Log in to Docker Hub
+      - name: Log in to GHCR
         uses: docker/login-action@v3
         with:
-          registry: docker.io
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_PASSWORD }}
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push ${{ matrix.arch }} nginx base image (native)
         env:
-          REGISTRY: ${{ env.REGISTRY }}/${{ env.DOCKER_ORG }}
+          IMAGE: ${{ needs.prepare.outputs.ghcr_prefix }}/ingress-nginx-nginx
           BASE_TAG: ${{ matrix.base_tag }}
           TAG_SUFFIX: ${{ needs.prepare.outputs.tag_suffix }}
           ARCH: ${{ matrix.arch }}
         run: |
-          echo "Building ${ARCH} nginx base ${BASE_TAG}${TAG_SUFFIX} natively from ${{ env.FORK_REPO }}@${{ matrix.upstream_chart_tag }}"
+          set -euo pipefail
+          echo "Building ${ARCH} nginx base ${IMAGE}:${BASE_TAG}${TAG_SUFFIX} natively from ${{ env.FORK_REPO }}@${{ matrix.upstream_chart_tag }}"
           cd images/nginx
-          make push REGISTRY=${REGISTRY} TAG=${BASE_TAG}${TAG_SUFFIX}-${ARCH} PLATFORMS=linux/${ARCH}
+          make push IMAGE="${IMAGE}" TAG="${BASE_TAG}${TAG_SUFFIX}-${ARCH}" PLATFORMS="linux/${ARCH}"
 
   merge-nginx-base:
     name: "Merge nginx base manifest ${{ matrix.base_tag }}"
-    runs-on: ubicloud-standard-2
+    runs-on: ubuntu-24.04
     needs: [prepare, build-nginx-base]
     strategy:
       fail-fast: false
@@ -199,13 +212,6 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v3
-        with:
-          registry: docker.io
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_PASSWORD }}
-
       - name: Log in to GHCR
         uses: docker/login-action@v3
         with:
@@ -213,30 +219,27 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Assemble multi-arch base manifests
+      - name: Assemble multi-arch base manifest
         env:
+          IMAGE: ${{ needs.prepare.outputs.ghcr_prefix }}/ingress-nginx-nginx
           BASE_TAG: ${{ matrix.base_tag }}
           TAG_SUFFIX: ${{ needs.prepare.outputs.tag_suffix }}
-          DOCKERHUB_PREFIX: ${{ env.REGISTRY }}/${{ env.DOCKER_ORG }}
-          GHCR_PREFIX: ${{ env.GHCR_REGISTRY }}/${{ env.GHCR_ORG }}
         run: |
           set -euo pipefail
           TAG="${BASE_TAG}${TAG_SUFFIX}"
-          AMD64="${DOCKERHUB_PREFIX}/nginx:${TAG}-amd64"
-          ARM64="${DOCKERHUB_PREFIX}/nginx:${TAG}-arm64"
+          AMD64="${IMAGE}:${TAG}-amd64"
+          ARM64="${IMAGE}:${TAG}-arm64"
 
-          echo "Combining ${AMD64} + ${ARM64} into multi-arch manifests"
-          # Final base manifest on Docker Hub (consumed by the controller build).
-          docker buildx imagetools create -t "${DOCKERHUB_PREFIX}/nginx:${TAG}" "${AMD64}" "${ARM64}"
-          # Mirror the same manifest to GHCR.
-          docker buildx imagetools create -t "${GHCR_PREFIX}/ingress-nginx-nginx:${TAG}" "${AMD64}" "${ARM64}"
+          echo "Combining ${AMD64} + ${ARM64} into ${IMAGE}:${TAG}"
+          # Final base manifest (consumed by the controller build).
+          docker buildx imagetools create -t "${IMAGE}:${TAG}" "${AMD64}" "${ARM64}"
 
-          echo "Docker Hub base manifest:"
-          docker buildx imagetools inspect "${DOCKERHUB_PREFIX}/nginx:${TAG}"
+          echo "Base manifest:"
+          docker buildx imagetools inspect "${IMAGE}:${TAG}"
 
   build-ingress-nginx:
     name: "Build chainguard/ingress-nginx@${{ matrix.app_version }} | ${{ matrix.chart_version }}"
-    runs-on: ubicloud-standard-8
+    runs-on: ubuntu-24.04
     needs: [prepare, merge-nginx-base]
     strategy:
       fail-fast: false
@@ -247,7 +250,7 @@ jobs:
     permissions:
       contents: read
       packages: write
-      
+
     steps:
       - name: Checkout the fork repository
         uses: actions/checkout@v4
@@ -257,8 +260,14 @@ jobs:
 
       - name: Configure Docker registry mirror
         run: |
+          set -euo pipefail
+          # Merge into the runner's existing daemon.json rather than overwrite
+          # it: GitHub-hosted runners ship their own settings in there.
           sudo mkdir -p /etc/docker
-          echo '{"registry-mirrors": ["https://mirror.gcr.io"]}' | sudo tee /etc/docker/daemon.json
+          [ -s /etc/docker/daemon.json ] || echo '{}' | sudo tee /etc/docker/daemon.json >/dev/null
+          sudo jq '. + {"registry-mirrors": ["https://mirror.gcr.io"]}' /etc/docker/daemon.json > /tmp/daemon.json
+          sudo mv /tmp/daemon.json /etc/docker/daemon.json
+          cat /etc/docker/daemon.json
           sudo systemctl restart docker
 
       - name: Set up QEMU
@@ -272,21 +281,14 @@ jobs:
           buildkitd-config-inline: |
             [registry."docker.io"]
               mirrors = ["mirror.gcr.io"]
-        
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v3
-        with:
-          registry: docker.io
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_PASSWORD }}
-      
+
       - name: Log in to GHCR
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      
+
       - name: Extract metadata
         id: meta
         run: |
@@ -300,7 +302,7 @@ jobs:
 
           echo "version=${VERSION}" >> $GITHUB_OUTPUT
           echo "date=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> $GITHUB_OUTPUT
-      
+
       - name: Install Go
         uses: actions/setup-go@v5
         with:
@@ -326,115 +328,94 @@ jobs:
       - name: Install crane
         uses: imjasonh/setup-crane@v0.4
 
-      - name: Build and push images to Docker Hub
+      - name: Build and push controller images to GHCR
         env:
           TAG: ${{ steps.meta.outputs.version }}${{ needs.prepare.outputs.tag_suffix }}
-          REGISTRY: ${{ env.REGISTRY }}/${{ env.DOCKER_ORG }}
+          GHCR_PREFIX: ${{ needs.prepare.outputs.ghcr_prefix }}
           TAG_SUFFIX: ${{ needs.prepare.outputs.tag_suffix }}
         run: |
           set -euo pipefail
-          BASE_TAG=$(cat images/nginx/TAG)${TAG_SUFFIX}
-          BASE_REF="${REGISTRY}/nginx:${BASE_TAG}"
+          # Upstream's Makefile hardcodes the image names as $(REGISTRY)/controller
+          # and $(REGISTRY)/controller-chroot. Rename them to ingress-nginx-* so
+          # the packages under the owner's namespace are self-describing and
+          # don't collide with unrelated "controller" packages. Fail loudly if
+          # upstream ever changes the Makefile so the rename no longer applies.
+          sed -i -E 's#\$\(REGISTRY\)/(controller(-chroot)?):#$(REGISTRY)/ingress-nginx-\1:#g' Makefile
+          for IMAGE in controller controller-chroot; do
+            if ! grep -qF -- "-t \$(REGISTRY)/ingress-nginx-${IMAGE}:\$(TAG)" Makefile; then
+              echo "ERROR: failed to rename ${IMAGE} image in upstream Makefile" >&2
+              exit 1
+            fi
+          done
+
+          BASE_REF="${GHCR_PREFIX}/ingress-nginx-nginx:$(cat images/nginx/TAG)${TAG_SUFFIX}"
           # Pin FROM to the exact digest of the base we just built and merged.
           # crane queries the registry directly (bypassing the docker mirror), and
           # a digest pin makes the pull content-addressed: immune to tag mutation
           # or pull-through-cache staleness. This is what guarantees the controller
           # layers on the freshly rebuilt base, never a stale cached one.
           BASE_DIGEST=$(crane digest "${BASE_REF}")
-          BASE_IMAGE="${REGISTRY}/nginx@${BASE_DIGEST}"
+          BASE_IMAGE="${BASE_REF%:*}@${BASE_DIGEST}"
           echo "Building from fork: ${{ env.FORK_REPO }}@${{ matrix.upstream_chart_tag }}"
-          echo "Pushing to: ${REGISTRY} (tag ${TAG})"
+          echo "Pushing to: ${GHCR_PREFIX}/ingress-nginx-{controller,controller-chroot}:${TAG}"
           echo "Pinned base image: ${BASE_IMAGE} (resolved from ${BASE_REF})"
 
-          make release BASE_IMAGE=${BASE_IMAGE} \
-            PLATFORMS="${{ env.GO_PLATFORMS }}" BUILDX_PLATFORMS=${{ env.BUILD_PLATFORMS }}
+          make release REGISTRY="${GHCR_PREFIX}" TAG="${TAG}" BASE_IMAGE="${BASE_IMAGE}" \
+            PLATFORMS="${{ env.GO_PLATFORMS }}" BUILDX_PLATFORMS="${{ env.BUILD_PLATFORMS }}"
 
-      - name: Mirror images to GHCR
-        env:
-          TAG: ${{ steps.meta.outputs.version }}${{ needs.prepare.outputs.tag_suffix }}
-          GHCR_PREFIX: ${{ env.GHCR_REGISTRY }}/${{ env.GHCR_ORG }}
-        run: |
-          set -euo pipefail
-          for IMAGE in controller controller-chroot; do
-            SRC="docker.io/${{ env.DOCKER_ORG }}/${IMAGE}:${TAG}"
-            DST="${GHCR_PREFIX}/ingress-nginx-${IMAGE}:${TAG}"
-            for attempt in 1 2 3 4 5; do
-              if crane copy "${SRC}" "${DST}"; then
-                break
-              fi
-              if [ "${attempt}" -eq 5 ]; then
-                echo "Mirror to GHCR failed after ${attempt} attempts" >&2
-                exit 1
-              fi
-              sleep_for=$((60 * attempt))
-              echo "Attempt ${attempt} failed (likely Docker Hub 429); retrying in ${sleep_for}s..." >&2
-              sleep "${sleep_for}"
-            done
-          done
-      
       - name: Install Helm
         uses: azure/setup-helm@v4
         with:
           version: 'latest'
-      
-      - name: Log in to Docker Hub with Helm
-        run: |
-          echo "${{ secrets.DOCKERHUB_PASSWORD }}" | helm registry login registry-1.docker.io \
-            --username ${{ secrets.DOCKERHUB_USERNAME }} \
-            --password-stdin
 
       - name: Log in to GHCR with Helm
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
         run: |
-          echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ${{ env.GHCR_REGISTRY }} \
-            --username ${{ github.actor }} \
+          echo "${GHCR_TOKEN}" | helm registry login "${GHCR_REGISTRY}" \
+            --username "${GHCR_USER}" \
             --password-stdin
 
-      - name: Package and push Helm chart to Docker Hub and GHCR
+      - name: Package and push Helm chart to GHCR
         env:
           CHART_VERSION: ${{ matrix.chart_version }}${{ needs.prepare.outputs.tag_suffix }}
-          DOCKER_ORG: ${{ env.DOCKER_ORG }}
-          GHCR_ORG: ${{ env.GHCR_ORG }}
-          GHCR_REGISTRY: ${{ env.GHCR_REGISTRY }}
+          GHCR_PREFIX: ${{ needs.prepare.outputs.ghcr_prefix }}
         run: |
-          # Navigate to the chart directory
+          set -euo pipefail
           cd charts/ingress-nginx
-
-          # Package the chart
-          helm package . --version ${CHART_VERSION}
-
-          # Push to Docker Hub as OCI artifact
-          helm push ingress-nginx-${CHART_VERSION}.tgz oci://registry-1.docker.io/${DOCKER_ORG}
-
-          # Push to GHCR as OCI artifact
-          helm push ingress-nginx-${CHART_VERSION}.tgz oci://${GHCR_REGISTRY}/${GHCR_ORG}
-
-          echo "Pushed Helm chart to oci://registry-1.docker.io/${DOCKER_ORG}/ingress-nginx:${CHART_VERSION}"
-          echo "Pushed Helm chart to oci://${GHCR_REGISTRY}/${GHCR_ORG}/ingress-nginx:${CHART_VERSION}"
+          helm package . --version "${CHART_VERSION}"
+          helm push "ingress-nginx-${CHART_VERSION}.tgz" "oci://${GHCR_PREFIX}"
+          echo "Pushed Helm chart to oci://${GHCR_PREFIX}/ingress-nginx:${CHART_VERSION}"
 
       - name: Generate build summary
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}${{ needs.prepare.outputs.tag_suffix }}
+          CHART_VERSION: ${{ matrix.chart_version }}${{ needs.prepare.outputs.tag_suffix }}
+          GHCR_PREFIX: ${{ needs.prepare.outputs.ghcr_prefix }}
         run: |
-          VERSION=${{ steps.meta.outputs.version }}${{ needs.prepare.outputs.tag_suffix }}
-          REGISTRY=${{ env.REGISTRY }}/${{ env.DOCKER_ORG }}
-          
-          echo "## Build Summary" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "**Source:** \`${{ env.FORK_REPO }}@${{ matrix.upstream_chart_tag }}\`" >> $GITHUB_STEP_SUMMARY
-          echo "**Version:** \`${VERSION}\`" >> $GITHUB_STEP_SUMMARY
-          echo "**Date:** ${{ steps.meta.outputs.date }}" >> $GITHUB_STEP_SUMMARY
-          echo "**Docker Org:** \`${{ env.DOCKER_ORG }}\`" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "### Built Images" >> $GITHUB_STEP_SUMMARY
-          echo "- \`${REGISTRY}/controller:${VERSION}\`" >> $GITHUB_STEP_SUMMARY
-          echo "- \`${REGISTRY}/controller-chroot:${VERSION}\`" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "### Packaged Charts" >> $GITHUB_STEP_SUMMARY
-          echo "- \`oci://registry-1.docker.io/${DOCKER_ORG}/ingress-nginx:${CHART_VERSION}\`" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "### Helm Override Example" >> $GITHUB_STEP_SUMMARY
-          echo "\`\`\`bash" >> $GITHUB_STEP_SUMMARY
-          echo "helm upgrade --install oci://registry-1.docker.io/porterhub/ingress-nginx:VERSION \\" >> $GITHUB_STEP_SUMMARY
-          echo "  --namespace ingress-nginx --create-namespace \\" >> $GITHUB_STEP_SUMMARY
-          echo "  --set controller.image.registry=docker.io \\" >> $GITHUB_STEP_SUMMARY
-          echo "  --set controller.image.image=${REGISTRY#*/}/controller \\" >> $GITHUB_STEP_SUMMARY
-          echo "  --set controller.image.tag=${VERSION}" >> $GITHUB_STEP_SUMMARY
-          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
+          {
+            echo "## Build Summary"
+            echo ""
+            echo "**Source:** \`${{ env.FORK_REPO }}@${{ matrix.upstream_chart_tag }}\`"
+            echo "**Version:** \`${VERSION}\`"
+            echo "**Date:** ${{ steps.meta.outputs.date }}"
+            echo "**Registry:** \`${GHCR_PREFIX}\`"
+            echo ""
+            echo "### Built Images"
+            echo "- \`${GHCR_PREFIX}/ingress-nginx-controller:${VERSION}\`"
+            echo "- \`${GHCR_PREFIX}/ingress-nginx-controller-chroot:${VERSION}\`"
+            echo ""
+            echo "### Packaged Charts"
+            echo "- \`oci://${GHCR_PREFIX}/ingress-nginx:${CHART_VERSION}\`"
+            echo ""
+            echo "### Helm Override Example"
+            echo "\`\`\`bash"
+            echo "helm upgrade --install ingress-nginx oci://${GHCR_PREFIX}/ingress-nginx --version ${CHART_VERSION} \\"
+            echo "  --namespace ingress-nginx --create-namespace \\"
+            echo "  --set controller.image.registry=${GHCR_REGISTRY} \\"
+            echo "  --set controller.image.image=${GHCR_PREFIX#*/}/ingress-nginx-controller \\"
+            echo "  --set controller.image.tag=${VERSION} \\"
+            echo "  --set controller.image.digest=null"
+            echo "\`\`\`"
+          } >> "$GITHUB_STEP_SUMMARY"
