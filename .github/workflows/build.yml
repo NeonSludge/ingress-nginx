@@ -185,6 +185,119 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # ------------------------------------------------------------------------
+      # TEMPORARY WORKAROUND (otel-abi-fix). Delete this whole step once
+      # chainguard-forks/ingress-nginx builds otel_ngx_module against the
+      # patched nginx tree. Nothing else in this workflow depends on it.
+      #
+      # Why: build.sh patches nginx with images/nginx/rootfs/patches, but the
+      # OpenTelemetry module is compiled by opentelemetry-cpp-contrib's
+      # nginx.cmake against a *fresh, unpatched* nginx tarball. When a patch
+      # changes a core struct (e.g. 37_*CVE-2026-49975 adds a member to
+      # ngx_http_headers_in_t), the module reads every request field at the
+      # wrong offset: r->internal reads as 1, so no span is ever started, no
+      # traces are exported and $opentelemetry_trace_id is empty.
+      #
+      # What: injects into the fork's build.sh:
+      #   1. a PATCH_COMMAND for nginx.cmake's ExternalProject, so the
+      #      module's nginx tree gets the same /patches as the real binary;
+      #   2. a check that the module's nginx headers are byte-identical to the
+      #      patched tree nginx was built from; on a mismatch the image build
+      #      fails instead of shipping a silently broken module.
+      # If upstream starts using PATCH_COMMAND itself, (1) is skipped and a
+      # notice suggests removing this step; (2) still guards the build.
+      # ------------------------------------------------------------------------
+      - name: "TEMP otel-abi-fix: build otel_ngx_module against patched nginx headers"
+        run: |
+          set -euo pipefail
+          BUILD_SH=images/nginx/rootfs/build.sh
+
+          cat > "${RUNNER_TEMP}/otel-abi-fix.sh" <<'EOF'
+          # --- BEGIN TEMP otel-abi-fix (injected by build.yml) ---
+          if grep -q 'PATCH_COMMAND' nginx.cmake; then
+            echo "otel-abi-fix: nginx.cmake already has a PATCH_COMMAND, not adding one"
+          else
+            cat > /tmp/otel-apply-nginx-patches.sh <<'OTEL_ABI_FIX_EOF'
+          #!/bin/bash
+          set -euo pipefail
+          # Same loop build.sh uses for the main nginx tree.
+          for PATCH in $(ls /patches); do
+            echo "otel-abi-fix: applying $PATCH"
+            if [[ "$PATCH" == *.txt ]]; then
+              patch -p0 < "/patches/$PATCH"
+            else
+              patch -p1 < "/patches/$PATCH"
+            fi
+          done
+          OTEL_ABI_FIX_EOF
+            chmod +x /tmp/otel-apply-nginx-patches.sh
+            grep -q '^  BUILD_IN_SOURCE 1$' nginx.cmake
+            sed -i 's#^  BUILD_IN_SOURCE 1$#  BUILD_IN_SOURCE 1\n  PATCH_COMMAND /tmp/otel-apply-nginx-patches.sh#' nginx.cmake
+            grep -q '^  PATCH_COMMAND /tmp/otel-apply-nginx-patches.sh$' nginx.cmake
+            echo "otel-abi-fix: nginx.cmake will apply /patches to the module's nginx tree"
+          fi
+          # --- END TEMP otel-abi-fix ---
+          EOF
+
+          cat > "${RUNNER_TEMP}/otel-abi-check.sh" <<'EOF'
+          # --- BEGIN TEMP otel-abi-fix check (injected by build.yml) ---
+          # Run from the module's cmake build dir. The module must be compiled
+          # against exactly the nginx headers the real binary was built from.
+          OTEL_NGX_SRC="$(pwd)/nginx/src/project_nginx/src"
+          REAL_NGX_SRC="${BUILD_PATH}/nginx-${NGINX_VERSION}/src"
+          otel_abi_mismatch=0
+          for h in $(cd "${REAL_NGX_SRC}" && find . -name '*.h'); do
+            if ! cmp -s "${REAL_NGX_SRC}/${h}" "${OTEL_NGX_SRC}/${h}"; then
+              echo "otel-abi-fix: header mismatch: src/${h#./}"
+              otel_abi_mismatch=1
+            fi
+          done
+          if [ "${otel_abi_mismatch}" -ne 0 ]; then
+            echo "otel-abi-fix: otel_ngx_module was compiled against different nginx headers than nginx itself" >&2
+            exit 1
+          fi
+          echo "otel-abi-fix: otel_ngx_module nginx headers match the patched nginx tree"
+          # --- END TEMP otel-abi-fix check ---
+          EOF
+
+          FIX_ANCHOR='cd ${BUILD_PATH}/opentelemetry-cpp-contrib-${OPENTELEMETRY_CONTRIB_COMMIT}/instrumentation/nginx'
+          CHECK_ANCHOR='cmake --build . -j ${CORES} --target install'
+
+          if grep -q 'PATCH_COMMAND' "${BUILD_SH}"; then
+            echo "::notice title=otel-abi-fix::${BUILD_SH} already mentions PATCH_COMMAND, so upstream may have fixed the OTel module build. Only the header check is injected; consider removing the 'TEMP otel-abi-fix' step."
+            FIX_FILE=""
+          else
+            FIX_FILE="${RUNNER_TEMP}/otel-abi-fix.sh"
+          fi
+
+          # Insert each snippet right after its anchor line; the anchor must
+          # appear exactly once, otherwise fail loudly rather than guess.
+          python3 - "${BUILD_SH}" "${FIX_ANCHOR}" "${FIX_FILE}" "${CHECK_ANCHOR}" "${RUNNER_TEMP}/otel-abi-check.sh" <<'PY'
+          import sys
+
+          path, inserts = sys.argv[1], sys.argv[2:]
+          with open(path) as f:
+              lines = f.read().split("\n")
+
+          for anchor, snippet_file in zip(inserts[0::2], inserts[1::2]):
+              if not snippet_file:
+                  continue
+              hits = [i for i, l in enumerate(lines) if l.strip() == anchor]
+              if len(hits) != 1:
+                  sys.exit(f"::error title=otel-abi-fix::expected exactly one line '{anchor}' in {path}, found {len(hits)}; "
+                           "upstream build.sh changed, revisit or remove the 'TEMP otel-abi-fix' step")
+              with open(snippet_file) as f:
+                  snippet = f.read().rstrip("\n").split("\n")
+              lines[hits[0] + 1:hits[0] + 1] = snippet
+
+          with open(path, "w") as f:
+              f.write("\n".join(lines))
+          PY
+
+          bash -n "${BUILD_SH}"
+          echo "Injected otel-abi-fix into ${BUILD_SH}:"
+          git --no-pager diff -- "${BUILD_SH}"
+
       - name: Build and push ${{ matrix.arch }} nginx base image (native)
         env:
           IMAGE: ${{ needs.prepare.outputs.ghcr_prefix }}/ingress-nginx-nginx
